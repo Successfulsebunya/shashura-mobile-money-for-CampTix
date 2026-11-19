@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       Shashura Mobile Money for CampTix
  * Description:       Accept MTN and Airtel Mobile Money (Uganda) in CampTix through the Shashura gateway.
- * Version:           1.0.4
+ * Version:           1.0.5
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            Techdom Digital Solutions
@@ -16,7 +16,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'SHASMOMO_VERSION', '1.0.4' );
+define( 'SHASMOMO_VERSION', '1.0.5' );
 define( 'SHASMOMO_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SHASMOMO_URL', plugin_dir_url( __FILE__ ) );
 

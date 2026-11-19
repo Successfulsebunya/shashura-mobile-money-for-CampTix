@@ -4,7 +4,7 @@ Tags: camptix, mobile money, mtn, airtel, uganda
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.0.4
+Stable tag: 1.0.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -120,6 +120,10 @@ A Shashura merchant account, with an app's Client ID and Client Secret, is requi
 
 == Changelog ==
 
+= 1.0.5 =
+* A ticket reservation is now kept while its payment prompt is still unresolved, instead of being released by CampTix's own timeout sweep. A collection that confirms late can still complete the order instead of landing on a seat already given up.
+* The plugin now checks that CampTix supports non-interactive payment results (the four-argument API in current CampTix 2.x) before registering as a payment method. On an incompatible version it shows an admin notice instead of registering, rather than risking a webhook request being terminated mid-response.
+
 = 1.0.4 =
 * Hardened the API endpoint: removed the per-site "API Base URL" setting entirely (including silently clearing any previously saved value). The endpoint is now fixed to Shashura's public API unless explicitly overridden by trusted deployment code (a `SHASMOMO_BASE_URL` constant in `wp-config.php`), never by a site's saved settings — closing a path where a compromised or tampered settings save could have redirected API credentials to another server. All requests now go through WordPress's safe HTTP transport, which blocks requests to private/internal network addresses.
 * The buyer now sees a specific reason when a payment is declined (not enough balance, wrong PIN, cancelled, timed out, etc.) instead of a generic "declined or expired" message.
@@ -145,6 +149,9 @@ A Shashura merchant account, with an app's Client ID and Client Secret, is requi
 * Initial release. MTN and Airtel Mobile Money collection for CampTix via the Shashura API, with number verification, webhook and status-enquiry reconciliation, duplicate-payment detection, and support for both CampTix 2.x and 1.4.x.
 
 == Upgrade Notice ==
+
+= 1.0.5 =
+Keeps ticket inventory reserved while a payment prompt is pending, and requires CampTix with non-interactive payment results (upgrade CampTix if you see the new admin notice). Recommended for all sites.
 
 = 1.0.4 =
 Security hardening: the API endpoint can no longer be redirected via site settings (removes the "API Base URL" field). Also adds buyer-facing decline reasons, safer handling of wrong-amount payments and refunds. Recommended for all sites.
