@@ -3,7 +3,7 @@
 define('ABSPATH', __DIR__);
 define('HOUR_IN_SECONDS',3600); define('MINUTE_IN_SECONDS',60); define('DAY_IN_SECONDS',86400);
 $GLOBALS['meta']=[]; $GLOBALS['cache']=[]; $GLOBALS['mail']=[]; $GLOBALS['status']='draft';
-class WP_Error { public function get_error_message(){return 'Mock error';} }
+class WP_Error { public function get_error_message(){return 'Mock error';} public function get_error_code(){return 'mock';} }
 function is_wp_error($x){return $x instanceof WP_Error;}
 function get_post_meta($id,$key,$single=true){return $GLOBALS['meta'][$id][$key]??'';}
 function update_post_meta($id,$key,$v){$GLOBALS['meta'][$id][$key]=$v;return true;}
@@ -44,6 +44,8 @@ class CampTix_Plugin {
 }
 $GLOBALS['camptix']=new CampTix_Plugin;
 class CampTix_Payment_Method {
+ const LOOKUP_SETTLED = 'settled', LOOKUP_OPEN = 'open', LOOKUP_EXPIRED = 'expired', LOOKUP_UNKNOWN = 'unknown', LOOKUP_UNREACHABLE = 'unreachable';
+ protected function lookup_result($status,$reason='',$data=null,$expires_at=0){return ['status'=>$status,'reason'=>$reason,'data'=>$data,'expires_at'=>$expires_at];}
  function get_order($token){return ['attendee_id'=>1,'total'=>100];}
  function get_order_by_attendee_id($id){return ['total'=>100];}
 }
