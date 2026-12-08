@@ -39,6 +39,7 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 		'refund-single'  => true,
 		'refund-all'     => true,
 		'refund-partial' => true,
+		'payment-lookup' => true,
 	);
 
 	const MAX_ATTEMPTS       = 5;           // PIN prompts per order.
@@ -1279,6 +1280,10 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 		$attempts[] = $attempt;
 		$this->save( $ctx, '_shashura_attempts', $attempts );
 		add_post_meta( $ctx['first'], '_shashura_ref', $attempt['ref'] );
+		// CampTix's timeout sweep may start from any attendee in the order.
+		if ( method_exists( $camptix, 'update_payment_token_meta' ) ) {
+			$camptix->update_payment_token_meta( $ctx['token'], '_shashura_latest_ref', $attempt['ref'] );
+		}
 
 		if ( method_exists( $camptix, 'set_order_session_expiry' ) ) {
 			$camptix->set_order_session_expiry( $ctx['token'], time() + self::SESSION_HOLD );
@@ -1808,6 +1813,70 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 	/* ==================================================================
 	 * CampTix timeout sweep: ask Shashura before an order is timed out
 	 * ================================================================ */
+
+	/**
+	 * Look up the gateway payment before CampTix releases a draft reservation.
+	 *
+	 * CampTix owns the timeout and inventory policy. The gateway settles only
+	 * confirmed, correctly attributed payments. An unknown or unreachable API
+	 * response cannot be evidence that a customer has not paid.
+	 *
+	 * @param string $payment_token The CampTix order payment token.
+	 * @return array CampTix payment lookup status.
+	 */
+	public function reconcile_payment( $payment_token ) {
+		$ctx = $this->load( $payment_token );
+		if ( ! $ctx ) {
+			return $this->lookup_result( self::LOOKUP_UNKNOWN, 'Shashura order cannot be loaded' );
+		}
+
+		// The legacy hook still runs after this callback on WordCamp.org.
+		// Avoid querying/settling the same token a second time in that hook.
+		$this->swept[ $payment_token ] = true;
+		if ( 'draft' !== $ctx['status'] ) {
+			return $this->lookup_result( self::LOOKUP_SETTLED, 'Shashura order already processed' );
+		}
+		if ( empty( $ctx['attempts'] ) ) {
+			return $this->lookup_result( self::LOOKUP_EXPIRED, 'no Shashura payment request was sent' );
+		}
+
+		$state = $this->settle( $ctx, false, true );
+		if ( 'paid' === $state ) {
+			return $this->lookup_result( self::LOOKUP_SETTLED, 'Shashura confirmed full payment; CampTix updated' );
+		}
+
+		$ctx = $this->load( $payment_token );
+		if ( ! $ctx ) {
+			return $this->lookup_result( self::LOOKUP_UNKNOWN, 'Shashura order changed during lookup' );
+		}
+
+		if ( 'reconciliation' === $state ) {
+			return $this->lookup_result( self::LOOKUP_UNKNOWN, 'Shashura collected a payment that needs manual reconciliation' );
+		}
+		if ( 'busy' === $state ) {
+			return $this->lookup_result( self::LOOKUP_UNKNOWN, 'another request is settling this Shashura order' );
+		}
+
+		// A transport failure must not release tickets as if the payment failed.
+		foreach ( $ctx['attempts'] as $attempt ) {
+			if ( ! in_array( $attempt['status'], self::FINAL_STATES, true ) && ! empty( $attempt['enquiry_error_class'] ) ) {
+				return $this->lookup_result( self::LOOKUP_UNREACHABLE, 'Shashura payment status API could not be reached' );
+			}
+		}
+
+		if ( $this->all_failed( array( 'attempts' => $ctx['attempts'] ) ) ) {
+			return $this->lookup_result( self::LOOKUP_EXPIRED, 'all Shashura payment attempts were definitively declined' );
+		}
+
+		// A newer prompt may still be approved. CampTix keeps the reservation
+		// until this payment window closes, then retries uncertain outcomes.
+		$latest     = end( $ctx['attempts'] );
+		$expires_at = ! empty( $latest['created'] ) ? (int) $latest['created'] + self::SESSION_HOLD : 0;
+		if ( $expires_at > time() ) {
+			return $this->lookup_result( self::LOOKUP_OPEN, 'Shashura payment prompt still may settle', null, $expires_at );
+		}
+		return $this->lookup_result( self::LOOKUP_UNKNOWN, 'Shashura prompt expired locally, but no definitive gateway outcome exists' );
+	}
 
 	public function reset_sweep() {
 		$this->swept = array();
