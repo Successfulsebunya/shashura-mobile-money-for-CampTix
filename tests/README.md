@@ -10,6 +10,8 @@ belong in a subdirectory and require their own environment.
 | `endpoint.php` | Saved endpoint ignored, safe-HTTP transport arguments, malformed trusted URLs, endpoint-bound token cache |
 | `mismatch.php` | Under/overpayments retain evidence, block another charge and unpaid callbacks, deduplicated alert, ordinary settlement |
 | `refund.php` | Failed/pending/unknown payout, transport ambiguity, persisted holds, full/partial retries, lock contention |
+| `lookup.php` | reconcile_payment(): settled once, pending kept while payable, transport/5xx/429 never failures, failed released, mismatch and unfulfilled held, past-release draft settled by the sweep, multi-attendee, lock races, legacy hook not repeated |
+| `refund_retry.php` | Proven-rejection allowlist (code and HTTP status), ambiguous errors block, per-ticket persistence and exactly-once application, identical-amount refunds, replays, failed payouts, lost acknowledgements, admin recovery, lock races |
 | `refund_confirmation.php` | Full and partial asynchronous confirmation handling, missing hold/transaction, unconfirmed payout |
 
 These are in-memory WordPress/CampTix doubles and mocked gateway responses.

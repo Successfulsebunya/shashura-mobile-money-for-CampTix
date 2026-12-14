@@ -19,7 +19,8 @@ foreach(['FAILED','PENDING','UNKNOWN',null,'TS'] as $state){
 }
 fixture();$m=method();Shasmomo_API::$refundResponse=new WP_Error;
 check($m->send_refund_request('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')['status']===CampTix_Plugin::PAYMENT_STATUS_REFUND_FAILED,'transport uncertainty reports failure');
-$m->send_refund_request('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');check(Shasmomo_API::$refundCalls===1,'ambiguous transport result blocks a second reversal');
+$after=Shasmomo_API::$refundCalls;check($after===2&&count(array_unique(Shasmomo_API::$refundKeys))===1,'unknown outcome is repeated once, with the SAME idempotency key');
+$m->send_refund_request('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');check(Shasmomo_API::$refundCalls===$after,'ambiguous transport result blocks a further request');
 fixture();$m=method();update_post_meta(1,'_shashura_refund_hold',['phase'=>'request_started']);
 $m->send_refund_request('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');check(Shasmomo_API::$refundCalls===0,'crash marker blocks reversal');
 fixture();$m=method();$lock=invoke($m,'lock','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');

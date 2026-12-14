@@ -10,7 +10,8 @@
  *  POST /requestToPay    {msisdn, amount, reference}      -> 202, data.tid
  *  GET  /enquiry/{ref}                                    -> data.state PENDING | TS | TF, data.amount, data.external_ref,
  *                                                           data.failure { code, message } on TF
- *  POST /refund          {tid, amount, reason, send_to_customer} -> data.amount_refunded, data.fully_refunded
+ *  POST /refund          {tid, amount, reason, send_to_customer, idempotency_key?} -> data.amount_refunded, data.fully_refunded, data.replayed
+ *  GET  /refund/{refund_ref|idempotency_key}              -> same data; 404 NOT_FOUND when no reversal exists
  *  Webhook  POST {event, environment, tid, external_ref, type, status, amount, ...}
  *           X-Shashura-Signature = hex HMAC-SHA256(raw body, app webhook secret)
  *
@@ -210,26 +211,43 @@ class Shasmomo_API {
 	 * @param string     $reason           Required by the gateway; never sent empty.
 	 * @param bool       $send_to_customer Whether to also push a real payout of the refunded
 	 *                                     amount back to the original msisdn.
+	 * @param string     $idempotency_key  8-64 chars [A-Za-z0-9_-]. Makes the call safely repeatable.
 	 * @return array|WP_Error {
 	 *     amount_refunded, refunded_total, refundable_total, fully_refunded, refund_ref,
 	 *     payout: null|{ status: TS|PENDING|FAILED, ref, message? }
 	 * }
 	 */
-	public function refund( $tid, $amount, $reason, $send_to_customer = true ) {
-		$res = $this->authed(
-			'POST',
-			'/refund',
-			array(
-				'tid'              => (string) $tid,
-				'amount'           => null === $amount ? 0 : (float) $amount,
-				'reason'           => '' !== trim( (string) $reason ) ? (string) $reason : 'Refund requested.',
-				'send_to_customer' => (bool) $send_to_customer,
-			)
+	public function refund( $tid, $amount, $reason, $send_to_customer = true, $idempotency_key = '' ) {
+		$body = array(
+			'tid'              => (string) $tid,
+			'amount'           => null === $amount ? 0 : (float) $amount,
+			'reason'           => '' !== trim( (string) $reason ) ? (string) $reason : 'Refund requested.',
+			'send_to_customer' => (bool) $send_to_customer,
 		);
-		if ( is_wp_error( $res ) ) {
-			return $res;
+		// With a key the gateway makes the refund repeatable: the same key returns the
+		// original refund (data.replayed) instead of reversing again.
+		if ( '' !== (string) $idempotency_key ) {
+			$body['idempotency_key'] = (string) $idempotency_key;
 		}
-		$data   = $this->data( $res );
+		$res = $this->authed( 'POST', '/refund', $body );
+		return is_wp_error( $res ) ? $res : $this->parse_refund( $this->data( $res ) );
+	}
+
+	/**
+	 * The state of a refund already made: whether the reversal exists and where its payout is.
+	 * Resolves an unknown outcome (timeout, lost response) without repeating the refund.
+	 * A 404 NOT_FOUND error means no reversal exists for the identifier (yet).
+	 *
+	 * @param string $id Gateway refund_ref, or the idempotency key the refund was sent with.
+	 * @return array|WP_Error Same shape as refund().
+	 */
+	public function refund_status( $id ) {
+		$res = $this->authed( 'GET', '/refund/' . rawurlencode( (string) $id ) );
+		return is_wp_error( $res ) ? $res : $this->parse_refund( $this->data( $res ) );
+	}
+
+	/** Normalised refund body, shared by refund() and refund_status(). */
+	private function parse_refund( array $data ) {
 		$payout = null;
 		if ( isset( $data['payout'] ) && is_array( $data['payout'] ) ) {
 			$payout = array(
@@ -244,6 +262,7 @@ class Shasmomo_API {
 			'refundable_total' => isset( $data['refundable_total'] ) && is_numeric( $data['refundable_total'] ) ? (float) $data['refundable_total'] : 0.0,
 			'fully_refunded'   => ! empty( $data['fully_refunded'] ),
 			'refund_ref'       => isset( $data['refund_ref'] ) ? sanitize_text_field( (string) $data['refund_ref'] ) : '',
+			'replayed'         => ! empty( $data['replayed'] ),
 			'payout'           => $payout,
 		);
 	}

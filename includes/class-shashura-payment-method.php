@@ -39,6 +39,7 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 		'refund-single'  => true,
 		'refund-all'     => true,
 		'refund-partial' => true,
+		'payment-lookup' => true,
 	);
 
 	const MAX_ATTEMPTS       = 5;           // PIN prompts per order.
@@ -67,6 +68,9 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 
 	/** @var array Orders already looked at during the current timeout sweep. */
 	private $swept = array();
+
+	/** @var bool True while reconcile_payment() runs for the timeout sweep. */
+	private $lookup_pass = false;
 
 	/* ==================================================================
 	 * Setup
@@ -108,6 +112,13 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 		add_action( 'rest_api_init', array( $this, 'register_rest_routes' ) );
 		add_action( 'camptix_timeout_sweep_start', array( $this, 'reset_sweep' ) );
 		add_action( 'camptix_pre_attendee_timeout', array( $this, 'pre_attendee_timeout' ) );
+		add_action( 'add_meta_boxes_tix_attendee', array( $this, 'register_recovery_box' ) );
+		add_action( 'shasmomo_reconcile_refunds', array( $this, 'reconcile_all_holds' ) );
+		if ( function_exists( 'wp_next_scheduled' ) && ! wp_next_scheduled( 'shasmomo_reconcile_refunds' ) ) {
+			wp_schedule_event( time() + 300, 'hourly', 'shasmomo_reconcile_refunds' );
+		}
+		add_action( 'admin_post_shasmomo_refund_recover', array( $this, 'handle_recovery' ) );
+		add_action( 'admin_notices', array( $this, 'recovery_notice' ) );
 		add_filter( 'camptix_currencies', array( $this, 'ensure_ugx' ) ); // CampTix 1.x has no UGX.
 		add_filter( 'wp_privacy_personal_data_exporters', array( $this, 'register_exporter' ) );
 		add_filter( 'wp_privacy_personal_data_erasers', array( $this, 'register_eraser' ) );
@@ -695,6 +706,11 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 			if ( 'draft' !== $status ) {
 				return false;
 			}
+			// The timeout sweep asks while the order is still a draft, which keeps its seat until
+			// the sweep itself times it out. Settling it now is what stops that timeout.
+			if ( $this->lookup_pass ) {
+				continue;
+			}
 			if ( method_exists( $camptix, 'get_draft_release_at' ) ) {
 				$release = (int) $camptix->get_draft_release_at( $id );
 			} else {
@@ -889,54 +905,222 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 	 * @return array { status, refund_transaction_id, refund_transaction_details }
 	 */
 	public function payment_refund_partial( $payment_token, $amount, $refunds_remainder ) {
-		return $this->send_refund_request( $payment_token, $refunds_remainder ? null : $amount, 'partial' );
+		return $this->send_refund_request( $payment_token, $refunds_remainder ? null : $amount, 'partial', $amount );
+	}
+
+	/**
+	 * Gateway error codes that PROVE no ledger reversal and no payout happened.
+	 *
+	 * Verified against the gateway source (api/v1/refund.php and gw_process_refund()): each of
+	 * these is returned before any money moves, or after the only write (the refunded_amount
+	 * compare-and-set) was undone. The HTTP status must match as well as the code, so a proxy,
+	 * WAF or router that reuses a code with another status is never trusted. Everything else
+	 * (timeouts, 5xx, 401/403/429 from the router, unreadable bodies, unknown codes) is
+	 * ambiguous and keeps the hold. See REFUND-RECOVERY.md.
+	 */
+	const REFUND_REJECTIONS = array(
+		'MISSING_IDENTIFIER'  => 400,
+		'INVALID_INPUT'       => 400,
+		'INVALID_AMOUNT'      => 400,
+		'INVALID_TRANSACTION' => 400,
+		'NOT_FOUND'           => 404,
+		'ALREADY_REFUNDED'    => 409,
+		'REFUND_CONFLICT'     => 409,
+		'INSUFFICIENT_FUNDS'  => 402,
+		'WALLET_FROZEN'       => 403,
+	);
+
+	/** Refund references already applied to CampTix for an order; a replay can never apply twice. */
+	const APPLIED_REFUNDS_KEY = '_shashura_applied_refunds';
+
+	/** Why the last refund attempt was rejected with nothing moved; shown to the site admin. */
+	const REFUND_REJECTION_KEY = '_shashura_refund_rejection';
+
+	/** Is this API error a rejection that proves no money moved? */
+	private function is_definitive_refund_rejection( $error ) {
+		$code = Shasmomo_API::error_code( $error );
+		return '' !== $code && isset( self::REFUND_REJECTIONS[ $code ] ) && Shasmomo_API::http_status( $error ) === self::REFUND_REJECTIONS[ $code ];
+	}
+
+	/** A failed refund result for CampTix that carries a reason. */
+	private function refund_failure( $message, $outcome ) {
+		return array(
+			'status'                     => CampTix_Plugin::PAYMENT_STATUS_REFUND_FAILED,
+			'transaction_id'             => '',
+			'refund_transaction_id'      => '',
+			'refund_transaction_details' => array( 'error' => $message ),
+			'outcome'                    => $outcome,
+		);
+	}
+
+	/** Whether the order's refund ref has been applied before. */
+	private function refund_already_applied( $first, $ref ) {
+		$applied = get_post_meta( $first, self::APPLIED_REFUNDS_KEY, true );
+		return '' !== $ref && is_array( $applied ) && in_array( $ref, $applied, true );
+	}
+
+	private function mark_refund_applied( $first, $ref ) {
+		if ( '' === $ref ) {
+			return;
+		}
+		$applied = get_post_meta( $first, self::APPLIED_REFUNDS_KEY, true );
+		$applied = is_array( $applied ) ? $applied : array();
+		if ( ! in_array( $ref, $applied, true ) ) {
+			$applied[] = $ref;
+			update_post_meta( $first, self::APPLIED_REFUNDS_KEY, array_slice( $applied, -100 ) );
+		}
+	}
+
+	/**
+	 * Which tickets a partial refund covers, and how the amount is split between them.
+	 * Persisted before the gateway is contacted, so a later webhook can finish the job.
+	 *
+	 * The selection is what CampTix posted (tix_refund_attendee_ids). Without one, it is every
+	 * ticket on the order that is not refunded yet, which is what CampTix itself refunds then.
+	 * The split mirrors CampTix: each ticket gets its discounted price, the last takes the rest.
+	 *
+	 * @param int[]      $order_ids Attendee IDs of the order.
+	 * @param float|null $amount    Amount CampTix is accounting for.
+	 * @return array|string { ids, allocation: id => amount, amount } or the reason it cannot be planned.
+	 */
+	private function plan_partial_refund( array $order_ids, $amount ) {
+		$amount = null === $amount ? 0.0 : (float) $amount;
+		if ( $amount <= 0 ) {
+			return 'The partial refund amount is missing.';
+		}
+
+		$selected = array();
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- CampTix verified this refund request before it reached the payment method.
+		if ( isset( $_POST['tix_refund_attendee_ids'] ) ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- cast to int below.
+			$selected = array_map( 'absint', (array) wp_unslash( $_POST['tix_refund_attendee_ids'] ) );
+		}
+		$ids = array();
+		foreach ( $order_ids as $id ) {
+			if ( 'refund' === get_post_status( $id ) ) {
+				continue;
+			}
+			if ( $selected && ! in_array( $id, $selected, true ) ) {
+				continue;
+			}
+			$ids[] = (int) $id;
+		}
+		if ( ! $ids || ( $selected && count( $ids ) !== count( array_unique( $selected ) ) ) ) {
+			return 'The selected tickets are not all refundable tickets of this order.';
+		}
+
+		$unallocated = $amount;
+		$allocation  = array();
+		$last        = end( $ids );
+		foreach ( $ids as $id ) {
+			$share            = $id === $last ? $unallocated : min( $unallocated, (float) get_post_meta( $id, 'tix_ticket_discounted_price', true ) );
+			$unallocated     -= $share;
+			$allocation[ $id ] = round( $share, 2 );
+		}
+		return array( 'ids' => $ids, 'allocation' => $allocation, 'amount' => $amount );
 	}
 
 	/**
 	 * Ask Shashura to reverse the order's collection.
 	 *
+	 * Outcomes, recorded as `outcome` on the result and the hold:
+	 *  - refunded:             reversal done and payout confirmed delivered. Hold released.
+	 *  - rejected:             the gateway proved nothing moved (REFUND_REJECTIONS). Hold released,
+	 *                          reason kept for the admin, a corrected request may be sent.
+	 *  - reversed_unconfirmed: ledger reversed, payout pending / failed / unknown. Hold kept;
+	 *                          the reversal is never repeated.
+	 *  - ambiguous:            timeout, 5xx, unreadable answer, crash. Hold kept until the admin
+	 *                          verifies it in the gateway (recovery box) or a webhook proves it.
+	 *
 	 * @param string     $payment_token
-	 * @param float|null $amount Amount to refund; null refunds whatever remains.
-	 * @return array { status, transaction_id, refund_transaction_id, refund_transaction_details }
+	 * @param float|null $amount   Amount to send the gateway; null refunds whatever remains.
+	 * @param string     $via      'full' (whole-order button) or 'partial' (per-ticket refund).
+	 * @param float|null $expected Amount CampTix accounts for on a partial refund.
+	 * @return array { status, transaction_id, refund_transaction_id, refund_transaction_details, outcome }
 	 */
-	public function send_refund_request( $payment_token, $amount = null, $via = 'full' ) {
-		$failed = array(
-			'status' => CampTix_Plugin::PAYMENT_STATUS_REFUND_FAILED,
-			'transaction_id' => '', 'refund_transaction_id' => '',
-			'refund_transaction_details' => array( 'error' => 'Refund requires manual reconciliation. Do not repeat the ledger reversal.' ),
-		);
+	public function send_refund_request( $payment_token, $amount = null, $via = 'full', $expected = null ) {
+		global $camptix;
+
 		$lock = $this->lock( $payment_token );
 		if ( ! $lock ) {
-			return $failed;
+			return $this->refund_failure( 'Another request is working on this order. Try again in a minute.', 'busy' );
 		}
 		try {
 			$ids = $this->find_attendee_ids( $payment_token );
 			if ( ! $ids ) {
-				return $failed;
+				return $this->refund_failure( 'The order has no tickets.', 'rejected' );
 			}
 			$first = $ids[0];
-			if ( get_post_meta( $first, '_shashura_refund_hold', true ) ) {
-				return $failed;
+			$held  = get_post_meta( $first, '_shashura_refund_hold', true );
+			if ( $held ) {
+				$why = is_array( $held ) && ! empty( $held['phase'] ) ? $held['phase'] : 'unknown';
+				return $this->refund_failure(
+					'A previous refund on this order is not reconciled yet (' . $why . '). Do not repeat the ledger reversal; use the Shashura refund recovery box on the first ticket of this order.',
+					'blocked'
+				);
 			}
+
+			$plan = null;
+			if ( 'partial' === $via ) {
+				$plan = $this->plan_partial_refund( $ids, $expected );
+				if ( is_string( $plan ) ) {
+					// Nothing was sent, so there is nothing to hold.
+					return $this->release_rejected( $first, $plan, 'INVALID_SELECTION', '' );
+				}
+			}
+
 			// Write before sending: a timeout or process crash must not invite another
 			// reversal. 'via' records whether this came from the whole-order refund
-			// button or a per-ticket partial refund — the later webhook confirmation
-			// needs to know which CampTix bookkeeping call to replay.
-			$hold = array( 'phase' => 'request_started', 'at' => time(), 'amount' => $amount, 'via' => $via, 'env' => $this->options['environment'] );
-			if ( ! update_post_meta( $first, '_shashura_refund_hold', $hold ) ) {
-				return $failed;
+			// button or a per-ticket partial refund. For a partial refund the affected
+			// tickets and the exact split are stored too, so a later webhook can finish it.
+			$hold = array(
+				'op_id' => 'op_' . wp_generate_password( 16, false, false ),
+				'phase' => 'request_started',
+				'at'    => time(),
+				'amount' => $amount,
+				'via'   => $via,
+				'env'   => $this->options['environment'],
+				'tid'   => (string) $camptix->get_post_meta_from_payment_token( $payment_token, 'tix_transaction_id' ),
+				'reason' => $this->refund_reason(),
+			);
+			if ( $plan ) {
+				$hold['attendee_ids']    = $plan['ids'];
+				$hold['allocation']      = $plan['allocation'];
+				$hold['expected_amount'] = $plan['amount'];
 			}
-			$result = $this->execute_refund_request( $payment_token, $amount );
-			if ( CampTix_Plugin::PAYMENT_STATUS_REFUNDED === $result['status'] ) {
+			if ( ! update_post_meta( $first, '_shashura_refund_hold', wp_slash( $hold ) ) ) {
+				return $this->refund_failure( 'Could not record the refund before sending it, so it was not sent.', 'rejected' );
+			}
+
+			$result  = $this->execute_refund_request( $payment_token, $amount, $hold['op_id'], $hold['reason'] );
+			$outcome = $result['outcome'];
+
+			if ( 'refunded' === $outcome ) {
+				// CampTix applies the ticket status itself on this return value.
+				$this->mark_refund_applied( $first, $result['refund_transaction_id'] );
 				delete_post_meta( $first, '_shashura_refund_hold' );
+				delete_post_meta( $first, self::REFUND_REJECTION_KEY );
+			} elseif ( 'rejected' === $outcome ) {
+				$d = $result['refund_transaction_details'];
+				delete_post_meta( $first, '_shashura_refund_hold' );
+				return $this->release_rejected( $first, isset( $d['error'] ) ? $d['error'] : 'Rejected.', isset( $d['code'] ) ? $d['code'] : '', $hold['op_id'], $result );
 			} else {
-				$hold['phase'] = 'reconciliation_required';
-				$hold['result'] = $result;
+				$hold['phase']   = 'reconciliation_required';
+				$hold['outcome'] = $outcome;
+				$hold['result']  = $result;
+				if ( '' !== $result['refund_transaction_id'] ) {
+					$hold['refund_ref'] = $result['refund_transaction_id'];
+				}
 				update_post_meta( $first, '_shashura_refund_hold', wp_slash( $hold ) );
 				wp_mail(
 					get_option( 'admin_email' ),
 					'CampTix Mobile Money refund needs reconciliation',
-					sprintf( "Customer payout is not confirmed. Refund reference: %s. Inspect the gateway ledger and payout status. Retry ONLY the payout in the Shashura dashboard if the reversal succeeded. Do not repeat the ledger reversal. The plugin has blocked further refund requests for this order pending manual reconciliation, and will clear automatically once Shashura confirms delivery. Order: %s", $result['refund_transaction_id'], admin_url( 'post.php?post=' . $first . '&action=edit' ) )
+					sprintf(
+						"The outcome of a refund is not confirmed (%s). Refund reference: %s. Inspect the gateway ledger and payout status. If the reversal succeeded, retry ONLY the payout in the Shashura dashboard. Do not repeat the ledger reversal. Further refunds on this order are blocked until it is reconciled. It clears by itself once Shashura confirms delivery; otherwise use the Shashura refund recovery box on the first ticket of the order. Order: %s",
+						$outcome,
+						'' !== $result['refund_transaction_id'] ? $result['refund_transaction_id'] : 'none received',
+						admin_url( 'post.php?post=' . $first . '&action=edit' )
+					)
 				);
 			}
 			return $result;
@@ -945,59 +1129,190 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 		}
 	}
 
-	private function execute_refund_request( $payment_token, $amount = null ) {
+	/**
+	 * A refund that provably moved nothing: remember why for the site admin, let a corrected
+	 * attempt through, and make CampTix log (and, for managers, show) the reason.
+	 */
+	private function release_rejected( $first, $message, $code, $op_id, $result = null ) {
 		global $camptix;
 
-		$result = array(
-			'status'                     => CampTix_Plugin::PAYMENT_STATUS_REFUND_FAILED,
-			'transaction_id'             => '',
-			'refund_transaction_id'      => '',
-			'refund_transaction_details' => array(),
-		);
+		update_post_meta( $first, self::REFUND_REJECTION_KEY, wp_slash( array(
+			'at'      => time(),
+			'code'    => (string) $code,
+			'message' => (string) $message,
+			'op_id'   => (string) $op_id,
+		) ) );
+		$camptix->log( 'Refund rejected, nothing was reversed or paid out' . ( '' !== $code ? ' (' . $code . ')' : '' ) . ': ' . $message, $first, null, 'refund' );
+
+		if ( method_exists( $camptix, 'error' ) && function_exists( 'current_user_can' ) && ! empty( $camptix->caps['manage_attendees'] ) && current_user_can( $camptix->caps['manage_attendees'] ) ) {
+			$camptix->error( sprintf( 'Shashura rejected the refund and nothing was reversed: %s. You can correct it and try again.', $message ) );
+		}
+		return $result ? $result : $this->refund_failure( (string) $message, 'rejected' );
+	}
+
+	/** The reason sent with a refund; CampTix posts one for single refunds, blank for refund-all and cron. */
+	private function refund_reason() {
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- CampTix verified this refund request.
+		$reason = isset( $_POST['tix_refund_request_reason'] ) ? sanitize_text_field( wp_unslash( $_POST['tix_refund_request_reason'] ) ) : '';
+		return '' !== $reason ? $reason : sprintf( 'Refund via %s', wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES ) );
+	}
+
+	/**
+	 * Turn a gateway refund answer (POST /refund or GET /refund/{id}) into a result.
+	 * Only a confirmed payout counts as refunded; a reversal without one stays held.
+	 */
+	private function refund_result_from_response( array $refund, $transaction_id ) {
+		$result                               = $this->refund_failure( '', 'ambiguous' );
+		$result['transaction_id']             = $transaction_id;
+		$result['refund_transaction_id']      = $refund['refund_ref'];
+		$result['refund_transaction_details'] = array( 'raw' => $refund );
+
+		if ( $refund['payout'] && 'TS' === $refund['payout']['status'] && $refund['amount_refunded'] > 0 && '' !== $refund['refund_ref'] ) {
+			$result['status']  = CampTix_Plugin::PAYMENT_STATUS_REFUNDED;
+			$result['outcome'] = 'refunded';
+		} elseif ( $refund['amount_refunded'] > 0 && '' !== $refund['refund_ref'] ) {
+			// Reversed, payout pending / failed / unknown. A 2xx without a reversal
+			// reference or amount cannot be tied to a reversal at all: stays ambiguous.
+			$result['outcome'] = 'reversed_unconfirmed';
+		}
+		return $result;
+	}
+
+	private function execute_refund_request( $payment_token, $amount = null, $op_id = '', $reason = '' ) {
+		global $camptix;
+
+		$result = $this->refund_failure( '', 'rejected' );
+		$result['refund_transaction_details'] = array();
 
 		$order          = $this->get_order( $payment_token );
 		$transaction_id = $camptix->get_post_meta_from_payment_token( $payment_token, 'tix_transaction_id' );
 
 		if ( empty( $order ) || ! $transaction_id ) {
+			// Failed before the gateway was contacted: nothing moved.
 			$camptix->log( 'Could not refund: no order or transaction id for this payment token.', null, array( 'payment_token' => $payment_token ), 'refund' );
+			$result['refund_transaction_details'] = array( 'error' => 'No order or transaction id for this payment token.', 'code' => 'NO_TRANSACTION' );
 			return $result;
 		}
-
-		// Blank on refund-all / cron-triggered refunds, which send no POST body.
-		$reason = isset( $_POST['tix_refund_request_reason'] ) ? sanitize_text_field( wp_unslash( $_POST['tix_refund_request_reason'] ) ) : '';
 		if ( '' === $reason ) {
-			$reason = sprintf( 'Refund via %s', wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES ) );
+			$reason = $this->refund_reason();
 		}
 
-		$refund = $this->api()->refund( $transaction_id, $amount, $reason, true );
+		// The operation id is the idempotency key: sending it again can never reverse twice.
+		$refund = $this->api()->refund( $transaction_id, $amount, $reason, true, $op_id );
+		if ( is_wp_error( $refund ) && '' !== $op_id && ! $this->is_definitive_refund_rejection( $refund ) ) {
+			// Unknown outcome. Repeating the SAME key is safe: the gateway returns the original
+			// refund if it was made, performs it once if it was not, or answers REFUND_BUSY.
+			$camptix->log( 'Shashura refund outcome unknown (' . $refund->get_error_message() . '); repeating once with the same operation id.', isset( $order['attendee_id'] ) ? $order['attendee_id'] : null, null, 'refund' );
+			$refund = $this->api()->refund( $transaction_id, $amount, $reason, true, $op_id );
+		}
 
 		if ( is_wp_error( $refund ) ) {
+			$result['outcome']                    = $this->is_definitive_refund_rejection( $refund ) ? 'rejected' : 'ambiguous';
 			$result['refund_transaction_details'] = array(
 				'error' => $refund->get_error_message(),
 				'code'  => Shasmomo_API::error_code( $refund ),
+				'http'  => Shasmomo_API::http_status( $refund ),
 			);
-			$camptix->log( 'Shashura refund failed: ' . $refund->get_error_message(), isset( $order['attendee_id'] ) ? $order['attendee_id'] : null, $result, 'refund' );
+			$camptix->log( 'Shashura refund failed (' . $result['outcome'] . '): ' . $refund->get_error_message(), isset( $order['attendee_id'] ) ? $order['attendee_id'] : null, $result, 'refund' );
 			return $result;
 		}
 
-		$result['transaction_id']             = $transaction_id;
-		$result['refund_transaction_id']      = $refund['refund_ref'];
-		$result['refund_transaction_details'] = array( 'raw' => $refund );
-
-		// A successful reversal does not prove delivery to the customer's phone.
-		// Pending, absent and unknown payout states need reconciliation too.
-		if ( $refund['payout'] && 'TS' === $refund['payout']['status'] && $refund['amount_refunded'] > 0 && '' !== $refund['refund_ref'] ) {
-			$result['status'] = CampTix_Plugin::PAYMENT_STATUS_REFUNDED;
-		} else {
+		$result = $this->refund_result_from_response( $refund, $transaction_id );
+		if ( 'refunded' !== $result['outcome'] ) {
 			$camptix->log(
-				'Refund ledger response received, but customer payout is not confirmed. Further reversals are blocked; reconcile the ledger and retry only the payout in the gateway dashboard.',
+				'Refund ledger response received, but customer payout is not confirmed. Further reversals are blocked; the gateway is re-checked automatically and the payout can be retried in the gateway dashboard.',
 				isset( $order['attendee_id'] ) ? $order['attendee_id'] : null,
 				$result,
 				'refund'
 			);
 		}
-
 		return $result;
+	}
+
+	/**
+	 * Ask the gateway where a held refund stands, and finish it if it is delivered.
+	 * Safe to run any number of times: lookups use the refund reference or operation id,
+	 * and a replay reuses the operation id, so money can never move twice.
+	 *
+	 * @param int  $first  First attendee of the order.
+	 * @param bool $replay When no reversal is found for an unknown outcome, send the refund
+	 *                     again with the same operation id (the gateway performs it once).
+	 * @return array { ok: bool, message: string }
+	 */
+	public function reconcile_hold( $first, $replay = false ) {
+		global $camptix;
+
+		$token = (string) get_post_meta( $first, 'tix_payment_token', true );
+		$lock  = '' !== $token ? $this->lock( $token ) : false;
+		if ( ! $lock ) {
+			return array( 'ok' => false, 'message' => 'Another request is working on this order. Try again in a minute.' );
+		}
+		try {
+			$hold = get_post_meta( $first, '_shashura_refund_hold', true );
+			if ( ! is_array( $hold ) || 'reconciliation_required' !== ( $hold['phase'] ?? '' ) || empty( $hold['op_id'] ) ) {
+				return array( 'ok' => false, 'message' => 'There is no reconcilable refund hold on this order.' );
+			}
+			$tid    = isset( $hold['tid'] ) ? (string) $hold['tid'] : '';
+			$known  = $this->held_refund_ref( $hold );
+			$status = $this->api()->refund_status( '' !== $known ? $known : $hold['op_id'] );
+
+			if ( ! is_wp_error( $status ) ) {
+				$result = $this->refund_result_from_response( $status, $tid );
+			} elseif ( 404 === Shasmomo_API::http_status( $status ) && 'NOT_FOUND' === Shasmomo_API::error_code( $status ) ) {
+				if ( ! $replay || '' !== $known ) {
+					return array( 'ok' => true, 'message' => 'The gateway has no reversal for this refund (yet). Nothing was moved.' );
+				}
+				$sent = $this->api()->refund( $tid, isset( $hold['amount'] ) ? $hold['amount'] : null, isset( $hold['reason'] ) ? $hold['reason'] : 'Refund requested.', true, $hold['op_id'] );
+				if ( is_wp_error( $sent ) ) {
+					if ( $this->is_definitive_refund_rejection( $sent ) ) {
+						delete_post_meta( $first, '_shashura_refund_hold' );
+						$this->release_rejected( $first, $sent->get_error_message(), Shasmomo_API::error_code( $sent ), $hold['op_id'] );
+						return array( 'ok' => true, 'message' => 'The gateway rejected the refund and nothing moved: ' . $sent->get_error_message() );
+					}
+					return array( 'ok' => false, 'message' => 'The gateway could not be reached or gave an unclear answer. Nothing was changed; try again.' );
+				}
+				$result = $this->refund_result_from_response( $sent, $tid );
+			} else {
+				return array( 'ok' => false, 'message' => 'The gateway could not be reached or gave an unclear answer. Nothing was changed; try again.' );
+			}
+
+			if ( 'refunded' === $result['outcome'] ) {
+				$this->finish_confirmed_refund( $first, $token, $hold, $result['refund_transaction_id'], array( 'gateway_status' => $result['refund_transaction_details']['raw'] ) );
+				return array( 'ok' => true, 'message' => 'The payout is delivered. Refund recorded as completed.' );
+			}
+
+			if ( '' !== $result['refund_transaction_id'] ) {
+				$hold['refund_ref']         = $result['refund_transaction_id'];
+				$hold['outcome']            = 'reversed_unconfirmed';
+				$hold['last_payout_status'] = $result['refund_transaction_details']['raw']['payout']['status'] ?? 'unknown';
+				$hold['result']             = $result;
+				update_post_meta( $first, '_shashura_refund_hold', wp_slash( $hold ) );
+				$camptix->log( 'Refund checked at the gateway: reversal exists, payout ' . $hold['last_payout_status'] . '. Hold stays.', $first, $result, 'refund' );
+				return array( 'ok' => true, 'message' => 'The reversal exists; the customer payout is ' . $hold['last_payout_status'] . '. If it failed, retry only the payout in the gateway dashboard.' );
+			}
+			return array( 'ok' => false, 'message' => 'The gateway answer could not be matched to a reversal. Nothing was changed.' );
+		} finally {
+			$this->unlock( $lock );
+		}
+	}
+
+	/** Cron: re-check every held refund, so a lost webhook never leaves a refund stuck. */
+	public function reconcile_all_holds() {
+		$ids = get_posts( array(
+			'post_type'        => 'tix_attendee',
+			'post_status'      => self::STATUSES,
+			'posts_per_page'   => 50,
+			'fields'           => 'ids',
+			'suppress_filters' => true,
+			// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- the hold exists only as post meta, and few orders ever have one.
+			'meta_key'         => '_shashura_refund_hold',
+		) );
+		foreach ( (array) $ids as $id ) {
+			$hold = get_post_meta( $id, '_shashura_refund_hold', true );
+			// Replay an unknown outcome only after the original request could no longer be running.
+			$old = is_array( $hold ) && (int) ( $hold['at'] ?? 0 ) < time() - self::LOCK_STALE_AFTER;
+			$this->reconcile_hold( (int) $id, $old );
+		}
 	}
 
 	/* ==================================================================
@@ -1279,6 +1594,10 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 		$attempts[] = $attempt;
 		$this->save( $ctx, '_shashura_attempts', $attempts );
 		add_post_meta( $ctx['first'], '_shashura_ref', $attempt['ref'] );
+		// On every draft of the order, so the timeout sweep finds it whichever sibling it reaches first.
+		if ( method_exists( $camptix, 'update_payment_token_meta' ) ) {
+			$camptix->update_payment_token_meta( $ctx['token'], '_shashura_attempt_ref', $attempt['ref'] );
+		}
 
 		if ( method_exists( $camptix, 'set_order_session_expiry' ) ) {
 			$camptix->set_order_session_expiry( $ctx['token'], time() + self::SESSION_HOLD );
@@ -1679,14 +1998,17 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 		if ( ! $ids ) {
 			return new WP_REST_Response( array( 'ok' => true, 'ignored' => true ), 200 );
 		}
-		$first = $ids[0];
 
 		// Same lock as refunds and settlement, so a confirmation can't race a new refund
 		// request on this order. Busy: ask Shashura to deliver it again later.
-		$token = (string) get_post_meta( $first, 'tix_payment_token', true );
+		$token = (string) get_post_meta( $ids[0], 'tix_payment_token', true );
 		if ( '' === $token ) {
 			return new WP_REST_Response( array( 'ok' => true, 'ignored' => true ), 200 );
 		}
+		// The hold lives on the order's FIRST ticket. The lookup above matched any ticket of
+		// the order (they all share the transaction id), so resolve the first one explicitly.
+		$order_ids = $this->find_attendee_ids( $token );
+		$first     = $order_ids ? $order_ids[0] : $ids[0];
 		$lock = $this->lock( $token );
 		if ( ! $lock ) {
 			return new WP_REST_Response( array( 'ok' => false, 'error' => 'busy' ), 503 );
@@ -1699,10 +2021,39 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 	}
 
 	/**
+	 * The refund reference and amount a `transaction.refunded` event carries.
+	 *
+	 * The gateway nests them under `refund` ({ refund_ref, amount }); the top-level
+	 * `amount` of the event is the ORIGINAL collection's, so it is never used. Flat
+	 * `refund_ref` / `amount_refunded` are still read for older senders.
+	 *
+	 * @return array { ref: string, amount: float|null }
+	 */
+	private function event_refund( array $event ) {
+		$r      = isset( $event['refund'] ) && is_array( $event['refund'] ) ? $event['refund'] : array();
+		$ref    = '';
+		$amount = null;
+		foreach ( array( isset( $r['refund_ref'] ) ? $r['refund_ref'] : null, isset( $event['refund_ref'] ) ? $event['refund_ref'] : null ) as $candidate ) {
+			if ( is_string( $candidate ) && '' !== $candidate ) {
+				$ref = $candidate;
+				break;
+			}
+		}
+		foreach ( array( isset( $r['amount'] ) ? $r['amount'] : null, isset( $event['amount_refunded'] ) ? $event['amount_refunded'] : null ) as $candidate ) {
+			if ( is_numeric( $candidate ) ) {
+				$amount = (float) $candidate;
+				break;
+			}
+		}
+		return array( 'ref' => $ref, 'amount' => $amount );
+	}
+
+	/**
 	 * Why a refund confirmation can't belong to the refund this order is waiting on, or ''.
 	 * Only fields the event actually carries are compared: a missing field can't prove a
 	 * mismatch. Covers an older refund's event arriving (or being replayed) after a newer
-	 * refund was requested, and an event from the other environment.
+	 * refund was requested, and an event from the other environment. The refund reference is
+	 * the identity; an amount alone never identifies a refund, since two refunds can match.
 	 */
 	private function refund_event_mismatch( array $event, array $hold ) {
 		$env = isset( $hold['env'] ) ? (string) $hold['env'] : (string) $this->options['environment'];
@@ -1718,30 +2069,42 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 			}
 		}
 
-		$held_ref  = isset( $hold['result']['refund_transaction_id'] ) ? (string) $hold['result']['refund_transaction_id'] : '';
-		$event_ref = '';
-		if ( isset( $event['refund_ref'] ) && is_scalar( $event['refund_ref'] ) ) {
-			$event_ref = (string) $event['refund_ref'];
-		}
-		if ( '' !== $held_ref && '' !== $event_ref && $held_ref !== $event_ref ) {
+		$held_ref = $this->held_refund_ref( $hold );
+		$got      = $this->event_refund( $event );
+		if ( '' !== $held_ref && '' !== $got['ref'] && $held_ref !== $got['ref'] ) {
 			return 'refund reference';
 		}
 
-		$event_amount = isset( $event['amount_refunded'] ) && is_numeric( $event['amount_refunded'] ) ? (float) $event['amount_refunded'] : null;
-		$held_amount  = isset( $hold['result']['refund_transaction_details']['raw']['amount_refunded'] ) && is_numeric( $hold['result']['refund_transaction_details']['raw']['amount_refunded'] )
+		$held_amount = isset( $hold['result']['refund_transaction_details']['raw']['amount_refunded'] ) && is_numeric( $hold['result']['refund_transaction_details']['raw']['amount_refunded'] )
 			? (float) $hold['result']['refund_transaction_details']['raw']['amount_refunded']
 			: null;
-		if ( null !== $event_amount && null !== $held_amount && $held_amount > 0 && abs( $event_amount - $held_amount ) > 0.001 ) {
+		if ( null !== $got['amount'] && null !== $held_amount && $held_amount > 0 && abs( $got['amount'] - $held_amount ) > 0.001 ) {
 			return 'amount';
 		}
 
 		return '';
 	}
 
+	/** The gateway's reference for the refund this hold waits on, or '' when it never got one. */
+	private function held_refund_ref( array $hold ) {
+		if ( ! empty( $hold['refund_ref'] ) ) {
+			return (string) $hold['refund_ref'];
+		}
+		return isset( $hold['result']['refund_transaction_id'] ) ? (string) $hold['result']['refund_transaction_id'] : '';
+	}
+
 	/** The rest of handle_refund_confirmation(), run under the order lock. */
 	private function apply_refund_confirmation( array $event, $first, $token ) {
 		/** @var $camptix Camptix_Plugin */
 		global $camptix;
+
+		$got = $this->event_refund( $event );
+
+		// A refund that was already applied (a replayed or re-sent confirmation) never applies
+		// twice, even when a newer refund of the same amount is now waiting.
+		if ( $this->refund_already_applied( $first, $got['ref'] ) ) {
+			return new WP_REST_Response( array( 'ok' => true, 'ignored' => true, 'duplicate' => true ), 200 );
+		}
 
 		// Read the hold under the lock: a refund request may have just replaced it.
 		$hold = get_post_meta( $first, '_shashura_refund_hold', true );
@@ -1761,9 +2124,13 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 
 		if ( 'TS' !== $status ) {
 			// Still not delivered (e.g. a FAILED notification arriving after the
-			// initial PENDING). Keep the hold, but record what we now know instead
-			// of leaving the admin to guess from the original, now-stale message.
+			// initial PENDING). Keep the hold and the affected tickets as they are, but
+			// record what we now know instead of leaving the admin to guess.
 			$hold['result']['refund_transaction_details'] = array( 'raw' => $event );
+			if ( '' !== $got['ref'] && '' === $this->held_refund_ref( $hold ) ) {
+				$hold['refund_ref'] = $got['ref'];
+			}
+			$hold['last_payout_status'] = '' !== $status ? $status : 'unknown';
 			update_post_meta( $first, '_shashura_refund_hold', wp_slash( $hold ) );
 			$camptix->log(
 				'Refund payout confirmed NOT delivered (' . ( $payout['message'] ?? 'no reason given' ) . '). Reconciliation hold remains; the ledger reversal was not repeated.',
@@ -1772,42 +2139,377 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 			return new WP_REST_Response( array( 'ok' => true, 'state' => 'still_held' ), 200 );
 		}
 
-		// Delivered. Release the hold either way; what happens next depends on
-		// whether the original call was a whole-order or a per-ticket refund.
-		delete_post_meta( $first, '_shashura_refund_hold' );
+		// Delivered. Adopt the reference this event proves (a refund whose answer was lost
+		// had none), then finish whichever kind of refund this was.
+		$ref = '' !== $this->held_refund_ref( $hold ) ? $this->held_refund_ref( $hold ) : $got['ref'];
+		return $this->finish_confirmed_refund( $first, $token, $hold, $ref, $event );
+	}
+
+	/**
+	 * A refund is proven delivered: apply it to CampTix exactly once and release the hold.
+	 * Callers hold the order lock. Safe to run again after a crash part-way through:
+	 * already-refunded tickets are skipped, and the reference is recorded once applied.
+	 *
+	 * @param array  $hold  The order's refund hold.
+	 * @param string $ref   Gateway refund reference.
+	 * @param array  $proof Webhook body or admin statement kept as evidence.
+	 */
+	private function finish_confirmed_refund( $first, $token, array $hold, $ref, array $proof ) {
+		global $camptix;
+
 		$data = isset( $hold['result'] ) && is_array( $hold['result'] ) ? $hold['result'] : array();
+		if ( '' !== $ref ) {
+			$data['refund_transaction_id'] = $ref;
+		}
+		$data['refund_transaction_details'] = array( 'raw' => $proof );
 
 		if ( 'partial' === ( $hold['via'] ?? 'full' ) ) {
-			// CampTix's own per-ticket bookkeeping (which attendees, what share of
-			// the amount each) only exists transiently inside camptix.php's own
-			// refund_attendees_partially() call — this hold cannot reconstruct it
-			// safely days later. Confirming delivery and unblocking further action
-			// is what matters here; applying the per-ticket split is a deliberate
-			// manual step, same as the rest of this patch's conservative posture.
-			$camptix->log(
-				'Refund payout for a PARTIAL refund is now confirmed delivered. The reconciliation hold is cleared. CampTix\'s per-ticket refund status was not changed automatically — update the affected attendee(s) manually if it has not already settled.',
-				$first, $data, 'refund'
-			);
-			wp_mail(
-				get_option( 'admin_email' ),
-				'CampTix Mobile Money partial refund payout confirmed',
-				sprintf( "The customer payout for a partial refund is now confirmed delivered (reference: %s). The reconciliation hold has been cleared. Please confirm the affected attendee(s) are marked refunded in CampTix. Order: %s", $data['refund_transaction_id'] ?? '', admin_url( 'post.php?post=' . $first . '&action=edit' ) )
-			);
-			return new WP_REST_Response( array( 'ok' => true, 'state' => 'cleared_partial' ), 200 );
+			$ids = isset( $hold['attendee_ids'] ) && is_array( $hold['attendee_ids'] ) ? array_map( 'intval', $hold['attendee_ids'] ) : array();
+			if ( ! $ids ) {
+				// A hold written before the tickets were recorded cannot be applied safely.
+				$this->mark_refund_applied( $first, $ref );
+				delete_post_meta( $first, '_shashura_refund_hold' );
+				$camptix->log( 'A partial refund payout is confirmed delivered, but this older hold does not say which tickets it covers. Mark the refunded tickets manually.', $first, $data, 'refund' );
+				wp_mail(
+					get_option( 'admin_email' ),
+					'CampTix Mobile Money partial refund payout confirmed',
+					sprintf( "A partial refund payout is confirmed delivered (reference: %s) but the affected tickets were not recorded. Mark them refunded in CampTix manually. Order: %s", $ref, admin_url( 'post.php?post=' . $first . '&action=edit' ) )
+				);
+				return new WP_REST_Response( array( 'ok' => true, 'state' => 'cleared_partial' ), 200 );
+			}
+
+			$order_ids = $this->find_attendee_ids( $token );
+			$todo      = array();
+			foreach ( $ids as $id ) {
+				$post = in_array( $id, $order_ids, true ) ? get_post( $id ) : null;
+				if ( $post && 'refund' !== $post->post_status ) {
+					$todo[] = $post;
+				}
+			}
+			if ( $todo ) {
+				$amount = isset( $hold['expected_amount'] ) ? (float) $hold['expected_amount'] : 0.0;
+				if ( false === $this->apply_partial_refund( $token, $todo, $data, $amount ) ) {
+					// Never half-apply: keep the hold so the admin sees it, tickets untouched.
+					$camptix->log( 'Partial refund confirmed delivered but this CampTix cannot record per-ticket refunds. Hold kept.', $first, $data, 'refund' );
+					return new WP_REST_Response( array( 'ok' => false, 'error' => 'cannot_apply' ), 500 );
+				}
+			}
+			$this->mark_refund_applied( $first, $ref );
+			delete_post_meta( $first, '_shashura_refund_hold' );
+			delete_post_meta( $first, self::REFUND_REJECTION_KEY );
+			$camptix->log( 'Partial refund payout confirmed delivered; ticket(s) ' . implode( ', ', $ids ) . ' recorded as refunded.', $first, $data, 'refund' );
+			return new WP_REST_Response( array( 'ok' => true, 'state' => 'refunded_partial', 'attendee_ids' => $ids ), 200 );
 		}
 
 		// Whole-order refund: replay the same call payment_refund() would have
 		// made had the payout already been confirmed at request time.
 		$data['status'] = CampTix_Plugin::PAYMENT_STATUS_REFUNDED;
 		$this->report( $token, CampTix_Plugin::PAYMENT_STATUS_REFUNDED, $data, false );
+		$this->mark_refund_applied( $first, $ref );
+		delete_post_meta( $first, '_shashura_refund_hold' );
+		delete_post_meta( $first, self::REFUND_REJECTION_KEY );
 		$camptix->log( 'Refund payout now confirmed delivered; order recorded as refunded.', $first, $data, 'refund' );
 
 		return new WP_REST_Response( array( 'ok' => true, 'state' => 'refunded' ), 200 );
 	}
 
+	/**
+	 * Record a delivered partial refund on exactly these tickets, through CampTix's own
+	 * accounting (the same call a synchronous partial refund makes).
+	 *
+	 * @param WP_Post[] $attendees Tickets still to be marked refunded.
+	 * @return bool False if this CampTix has no such accounting.
+	 */
+	private function apply_partial_refund( $token, array $attendees, array $data, $amount ) {
+		global $camptix;
+
+		if ( ! method_exists( $camptix, 'partial_refund_result' ) ) {
+			return false;
+		}
+		// partial_refund_result() is protected in CampTix; run it in CampTix's own scope.
+		$call = Closure::bind(
+			function ( $t, $a, $d, $amt ) {
+				return $this->partial_refund_result( $t, $a, $d, $amt );
+			},
+			$camptix,
+			get_class( $camptix )
+		);
+		$call( $token, $attendees, $data, $amount );
+		return true;
+	}
+
+	/* ==================================================================
+	 * Admin recovery after an ambiguous refund
+	 * ================================================================ */
+
+	public function register_recovery_box( $post ) {
+		if ( $post && ( get_post_meta( $post->ID, '_shashura_refund_hold', true ) || get_post_meta( $post->ID, self::REFUND_REJECTION_KEY, true ) ) ) {
+			add_meta_box( 'shasmomo-refund-recovery', 'Shashura refund recovery', array( $this, 'render_recovery_box' ), 'tix_attendee', 'normal', 'high' );
+		}
+	}
+
+	public function render_recovery_box( $post ) {
+		$hold   = get_post_meta( $post->ID, '_shashura_refund_hold', true );
+		$reject = get_post_meta( $post->ID, self::REFUND_REJECTION_KEY, true );
+
+		if ( is_array( $reject ) ) {
+			printf(
+				'<p><strong>Last refund was rejected and nothing moved</strong> (%s): %s. A corrected refund may be sent.</p>',
+				esc_html( isset( $reject['code'] ) ? $reject['code'] : '' ),
+				esc_html( isset( $reject['message'] ) ? $reject['message'] : '' )
+			);
+		}
+		if ( ! is_array( $hold ) ) {
+			return;
+		}
+
+		$ref = $this->held_refund_ref( $hold );
+		printf(
+			'<p>This order has a refund that is <strong>not reconciled</strong>. Further refunds are blocked so money is never reversed twice.</p><ul><li>Operation: %s</li><li>Phase: %s, outcome: %s</li><li>Gateway refund reference: %s</li><li>Tickets: %s</li></ul>',
+			esc_html( isset( $hold['op_id'] ) ? $hold['op_id'] : '-' ),
+			esc_html( isset( $hold['phase'] ) ? $hold['phase'] : '-' ),
+			esc_html( isset( $hold['outcome'] ) ? $hold['outcome'] : '-' ),
+			esc_html( '' !== $ref ? $ref : 'none received' ),
+			esc_html( ! empty( $hold['attendee_ids'] ) ? implode( ', ', $hold['attendee_ids'] ) : 'whole order' )
+		);
+
+		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" style="margin:1em 0">';
+		wp_nonce_field( 'shasmomo_refund_recover_' . $post->ID );
+		echo '<input type="hidden" name="action" value="shasmomo_refund_recover"><input type="hidden" name="attendee_id" value="' . (int) $post->ID . '"><input type="hidden" name="recovery" value="check">';
+		echo '<p><button class="button button-primary">Check the gateway now (safe, never reverses twice)</button></p></form>';
+		$this->recovery_form( $post->ID, 'complete', 'Mark refund completed',
+			'I checked the Shashura dashboard: the reversal happened AND the customer payout was delivered.',
+			'Gateway refund reference' . ( '' !== $ref ? '' : ' (required)' ), $ref );
+		if ( '' === $ref ) {
+			$this->recovery_form( $post->ID, 'release', 'Release hold, nothing was reversed',
+				'I checked the Shashura dashboard: NO reversal exists for this refund attempt.', '', '' );
+		}
+	}
+
+	private function recovery_form( $id, $action, $button, $statement, $ref_label, $ref ) {
+		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" style="margin:1em 0">';
+		wp_nonce_field( 'shasmomo_refund_recover_' . $id );
+		echo '<input type="hidden" name="action" value="shasmomo_refund_recover">';
+		echo '<input type="hidden" name="attendee_id" value="' . (int) $id . '">';
+		echo '<input type="hidden" name="recovery" value="' . esc_attr( $action ) . '">';
+		if ( '' !== $ref_label ) {
+			echo '<p><label>' . esc_html( $ref_label ) . ' <input type="text" name="refund_ref" value="' . esc_attr( $ref ) . '" class="regular-text"></label></p>';
+		}
+		echo '<p><label><input type="checkbox" name="confirmed" value="1"> ' . esc_html( $statement ) . '</label></p>';
+		echo '<p><button class="button">' . esc_html( $button ) . '</button></p></form>';
+	}
+
+	/** admin-post handler for the recovery box. */
+	public function handle_recovery() {
+		$id = isset( $_POST['attendee_id'] ) ? absint( $_POST['attendee_id'] ) : 0;
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'You are not allowed to reconcile refunds.', '', array( 'response' => 403 ) );
+		}
+		check_admin_referer( 'shasmomo_refund_recover_' . $id );
+
+		$result = $this->recover(
+			$id,
+			isset( $_POST['recovery'] ) ? sanitize_key( wp_unslash( $_POST['recovery'] ) ) : '',
+			isset( $_POST['refund_ref'] ) ? sanitize_text_field( wp_unslash( $_POST['refund_ref'] ) ) : '',
+			! empty( $_POST['confirmed'] )
+		);
+		wp_safe_redirect( add_query_arg( 'shasmomo_recovery', rawurlencode( $result['message'] ), get_edit_post_link( $id, 'raw' ) ) );
+		exit;
+	}
+
+	public function recovery_notice() {
+		if ( isset( $_GET['shasmomo_recovery'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- display only.
+			echo '<div class="notice notice-info"><p>' . esc_html( sanitize_text_field( wp_unslash( $_GET['shasmomo_recovery'] ) ) ) . '</p></div>'; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		}
+	}
+
+	/**
+	 * Resolve an unreconciled refund by hand, after checking the gateway.
+	 *
+	 * 'complete': the admin states the reversal AND the payout are confirmed in the gateway.
+	 *             The affected tickets are marked refunded (once), under the order lock.
+	 * 'release':  the admin states NO reversal exists. Only allowed while no reversal
+	 *             reference is known, and a request that may still be running is never released.
+	 *
+	 * @return array { ok: bool, message: string }
+	 */
+	public function recover( $first, $action, $ref, $confirmed ) {
+		global $camptix;
+
+		$no = function ( $m ) {
+			return array( 'ok' => false, 'message' => $m );
+		};
+		if ( 'check' === $action ) {
+			return $this->reconcile_hold( $first, true );
+		}
+		if ( ! $confirmed ) {
+			return $no( 'Tick the confirmation: this must be checked in the Shashura dashboard first.' );
+		}
+		$token = (string) get_post_meta( $first, 'tix_payment_token', true );
+		if ( '' === $token ) {
+			return $no( 'Not an order ticket.' );
+		}
+		$lock = $this->lock( $token );
+		if ( ! $lock ) {
+			return $no( 'Another request is working on this order. Try again in a minute.' );
+		}
+		try {
+			$ids = $this->find_attendee_ids( $token );
+			if ( ! $ids || (int) $ids[0] !== (int) $first ) {
+				return $no( 'Open the first ticket of the order.' );
+			}
+			$hold = get_post_meta( $first, '_shashura_refund_hold', true );
+			if ( ! is_array( $hold ) ) {
+				return $no( 'There is no refund hold on this order.' );
+			}
+			$known = $this->held_refund_ref( $hold );
+
+			if ( 'release' === $action ) {
+				if ( '' !== $known ) {
+					return $no( 'A reversal reference is known, so money moved. Mark it completed once the payout is delivered; it cannot be released.' );
+				}
+				if ( 'request_started' === ( $hold['phase'] ?? '' ) && (int) ( $hold['at'] ?? 0 ) > time() - self::LOCK_STALE_AFTER ) {
+					return $no( 'The request may still be running. Wait a few minutes.' );
+				}
+				delete_post_meta( $first, '_shashura_refund_hold' );
+				$camptix->log( 'Refund hold released by an administrator after checking the gateway: no reversal exists. Operation ' . ( $hold['op_id'] ?? '-' ), $first, $hold, 'refund' );
+				return array( 'ok' => true, 'message' => 'Hold released. A new refund can be sent.' );
+			}
+
+			if ( 'complete' === $action ) {
+				if ( '' !== $known && '' !== $ref && $ref !== $known ) {
+					return $no( 'The reference does not match the refund this order is waiting on.' );
+				}
+				$ref = '' !== $known ? $known : $ref;
+				if ( ! preg_match( '/^[A-Za-z0-9_\-]{1,64}$/', $ref ) ) {
+					return $no( 'Enter the gateway refund reference.' );
+				}
+				if ( $this->refund_already_applied( $first, $ref ) ) {
+					delete_post_meta( $first, '_shashura_refund_hold' );
+					return array( 'ok' => true, 'message' => 'That refund was already applied; the hold is cleared.' );
+				}
+				$camptix->log( 'Refund marked completed by an administrator after checking the gateway. Reference ' . $ref, $first, $hold, 'refund' );
+				$this->finish_confirmed_refund( $first, $token, $hold, $ref, array( 'recovered_by_admin' => true, 'refund_ref' => $ref ) );
+				return array( 'ok' => true, 'message' => 'Refund recorded as completed.' );
+			}
+			return $no( 'Unknown recovery action.' );
+		} finally {
+			$this->unlock( $lock );
+		}
+	}
+
 	/* ==================================================================
 	 * CampTix timeout sweep: ask Shashura before an order is timed out
 	 * ================================================================ */
+
+	/* ==================================================================
+	 * CampTix payment lookup: what became of this order's payment?
+	 * ================================================================ */
+
+	/** A reconcile_payment() result. Strings match CampTix_Payment_Method::LOOKUP_*, which older CampTix lacks. */
+	private function lookup( $status, $reason, $data = null, $expires_at = 0 ) {
+		return array(
+			'status'     => $status,
+			'expires_at' => (int) $expires_at,
+			'reason'     => $reason,
+			'data'       => $data,
+		);
+	}
+
+	/**
+	 * Called by the CampTix timeout sweep before a draft order is timed out.
+	 *
+	 * Asks Shashura itself (never the browser, never a webhook body) under the order lock, and
+	 * settles through the same validated path as the webhook and the buyer's return: the
+	 * attempt must be paid, for exactly the order total, and the order still reserved.
+	 *
+	 * - settled:     paid and completed here (once; a webhook racing us waits on the lock).
+	 * - open:        a prompt is still pending. Keep the seats until its session ends.
+	 * - expired:     every attempt definitively failed, or none was ever sent. Safe to release.
+	 * - unreachable: Shashura could not be reached (transport, 5xx, rate limit). Never a failure.
+	 * - unknown:     anything unclear: unknown reference, order being settled elsewhere, or
+	 *                a payment that needs manual reconciliation (wrong amount, unfulfilled).
+	 *
+	 * @param string $payment_token CampTix payment token of a draft order.
+	 * @return array See CampTix_Payment_Method::reconcile_payment().
+	 */
+	public function reconcile_payment( $payment_token ) {
+		$payment_token = (string) $payment_token;
+		// The legacy camptix_pre_attendee_timeout hook fires for the same attendee afterwards:
+		// it must not look the order up a second time.
+		$this->swept[ $payment_token ] = true;
+
+		$ctx = $this->load( $payment_token );
+		if ( ! $ctx ) {
+			return $this->lookup( 'unknown', 'order not found' );
+		}
+		if ( ! $ctx['attempts'] ) {
+			return $this->lookup( 'expired', 'no mobile money payment was started for this order' );
+		}
+
+		$this->lookup_pass = true;
+		try {
+			$state = $this->settle( $ctx, false, true );
+		} finally {
+			$this->lookup_pass = false;
+		}
+
+		if ( 'paid' === $state ) {
+			return $this->lookup( 'settled', 'payment found at Shashura and settled' );
+		}
+		if ( 'busy' === $state ) {
+			return $this->lookup( 'unknown', 'the order is being settled by another request' );
+		}
+
+		// settle() may have updated the attempts, so decide on the saved copy.
+		$ctx      = $this->load( $payment_token );
+		$attempts = $ctx ? $ctx['attempts'] : array();
+		$summary  = array();
+		foreach ( $attempts as $a ) {
+			$summary[] = array( 'ref' => $a['ref'], 'status' => $a['status'], 'raw_state' => isset( $a['raw_state'] ) ? $a['raw_state'] : '' );
+		}
+
+		if ( 'reconciliation' === $state || $this->needs_reconciliation( $attempts ) ) {
+			return $this->lookup( 'unknown', 'a payment was collected but needs reconciliation (amount mismatch or seats no longer held); the site administrator was alerted', $summary );
+		}
+
+		$open = array_filter( $attempts, function ( $a ) {
+			return ! in_array( $a['status'], self::FINAL_STATES, true );
+		} );
+
+		// Shashura could not be asked: that says nothing about whether the buyer paid.
+		foreach ( $open as $a ) {
+			if ( empty( $a['enquiry_error_class'] ) ) {
+				continue;
+			}
+			$http = (int) substr( strrchr( $a['enquiry_error_class'], ':' ), 1 );
+			// Only a transport failure or a server-side error means "could not ask". A rejected
+			// credential or a bad request is an answer: the order is kept, but not as unreachable.
+			if ( 0 === strpos( $a['enquiry_error_class'], 'shashura_transport:' ) || $http >= 500 || 429 === $http ) {
+				return $this->lookup( 'unreachable', 'Shashura could not be reached (' . $a['enquiry_error_class'] . ')', $summary );
+			}
+			return $this->lookup( 'unknown', 'Shashura answered the enquiry with an error (' . $a['enquiry_error_class'] . ')', $summary );
+		}
+
+		if ( ! $open ) {
+			// Only failed or rejected attempts are left: nothing can still complete.
+			return $this->lookup( 'expired', 'every payment attempt failed at Shashura', $summary );
+		}
+
+		// A prompt Shashura has no record of (yet) is not a failed payment.
+		foreach ( $open as $a ) {
+			if ( 'lost' === $a['status'] ) {
+				return $this->lookup( 'unknown', 'Shashura has no record of attempt ' . $a['ref'] . ' yet', $summary );
+			}
+		}
+
+		// Still pending at Shashura: the prompt can be approved until its session ends.
+		$expires = 0;
+		foreach ( $open as $a ) {
+			$expires = max( $expires, (int) $a['created'] + self::SESSION_HOLD );
+		}
+		return $this->lookup( 'open', 'a payment prompt is still pending at Shashura', $summary, $expires );
+	}
 
 	public function reset_sweep() {
 		$this->swept = array();
