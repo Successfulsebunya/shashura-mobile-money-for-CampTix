@@ -18,6 +18,13 @@ These are in-memory WordPress/CampTix doubles and mocked gateway responses.
 They do not contact Shashura, use production credentials, or move money.
 The workflow runs them on PHP 7.4, 8.2 and 8.4, and checks PHP syntax.
 
+They are **not** the historical 92-check end-to-end suite. That suite and the
+independent security-review report have not been published in this repository.
+Do not describe these regressions as proof of that historical claim or of a
+complete security audit.
+
 Remaining release verification includes real WordPress HTTP/DNS behaviour,
 WordPress/CampTix integration, database concurrency, multisite isolation,
 privacy export/erasure, and the gateway's actual refund/webhook contract.
+Track these gaps in #29, #31, #36, #41 and #53. A green mocked suite alone does
+not establish end-to-end compatibility or close those issues.
