@@ -1303,7 +1303,7 @@ class Shasmomo_Payment_Method extends CampTix_Payment_Method {
 			'post_status'      => self::STATUSES,
 			'posts_per_page'   => 50,
 			'fields'           => 'ids',
-			'suppress_filters' => true,
+			'suppress_filters' => false,
 			// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- the hold exists only as post meta, and few orders ever have one.
 			'meta_key'         => '_shashura_refund_hold',
 		) );
